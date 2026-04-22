@@ -1,0 +1,137 @@
+name: PayZap CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  release:
+    types: [created]
+
+env:
+  FLUTTER_VERSION: '3.22.3'
+
+jobs:
+  # ── ANALYZE & TEST ──────────────────────────────────────────
+  test:
+    name: Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Install dependencies
+        run: flutter pub get
+      - name: Generate code
+        run: dart run build_runner build --delete-conflicting-outputs
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+      - name: Run unit tests
+        run: flutter test test/unit/ --coverage
+      - name: Run widget tests
+        run: flutter test test/widget/
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: coverage/lcov.info
+
+  # ── BUILD ANDROID APK ────────────────────────────────────────
+  build-android:
+    name: Build Android APK + AAB
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Install dependencies
+        run: flutter pub get
+      - name: Generate code
+        run: dart run build_runner build --delete-conflicting-outputs
+      - name: Download fonts
+        run: |
+          mkdir -p assets/fonts
+          # DM Sans
+          curl -L "https://fonts.google.com/download?family=DM+Sans" -o dmsans.zip && unzip -j dmsans.zip "*.ttf" -d assets/fonts/ || true
+          # Space Mono
+          curl -L "https://fonts.google.com/download?family=Space+Mono" -o spacemono.zip && unzip -j spacemono.zip "*.ttf" -d assets/fonts/ || true
+      - name: Setup keystore
+        run: |
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/keystore.jks
+          cat > android/key.properties << EOF
+          storePassword=${{ secrets.STORE_PASSWORD }}
+          keyPassword=${{ secrets.KEY_PASSWORD }}
+          keyAlias=${{ secrets.KEY_ALIAS }}
+          storeFile=keystore.jks
+          EOF
+      - name: Build APK (Debug)
+        run: flutter build apk --debug --split-per-abi
+      - name: Build APK (Release)
+        run: flutter build apk --release --split-per-abi --obfuscate --split-debug-info=debug_info/
+      - name: Build AAB (Play Store)
+        run: flutter build appbundle --release --obfuscate --split-debug-info=debug_info/
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-builds
+          path: |
+            build/app/outputs/flutter-apk/*.apk
+            build/app/outputs/bundle/release/*.aab
+          retention-days: 30
+
+  # ── BUILD iOS ────────────────────────────────────────────────
+  build-ios:
+    name: Build iOS IPA
+    runs-on: macos-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Install dependencies
+        run: flutter pub get
+      - name: Generate code
+        run: dart run build_runner build --delete-conflicting-outputs
+      - name: Install CocoaPods
+        run: cd ios && pod install --repo-update
+      - name: Build iOS (no-codesign)
+        run: flutter build ios --release --no-codesign
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build
+          path: build/ios/iphoneos/Runner.app
+          retention-days: 30
+
+  # ── DEPLOY TO PLAY STORE ─────────────────────────────────────
+  deploy-play-store:
+    name: Deploy to Google Play
+    runs-on: ubuntu-latest
+    needs: build-android
+    if: github.event_name == 'release'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-builds
+      - name: Upload to Play Store (Internal Track)
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+          packageName: com.payzap.app
+          releaseFiles: '*.aab'
+          track: internal
+          status: draft
